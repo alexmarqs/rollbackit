@@ -75,7 +75,8 @@ export type Rollback = {
 	 * aborts on timeout or rollback. A success that arrives after the step's
 	 * timeout or during rollback is compensated once, or returned in `pending`
 	 * when the unwind stops first. One that arrives after rollback returned is
-	 * left alone and named in `unsettled`.
+	 * left alone and named in `unsettled`. A step timeout only rejects this
+	 * call: rollback starts when the error leaves the scope callback.
 	 */
 	step: <T>(
 		description: string,

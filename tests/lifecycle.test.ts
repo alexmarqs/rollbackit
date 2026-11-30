@@ -587,3 +587,40 @@ test("a failing undo for a caught step timeout is reported and does not close th
 	});
 	expect(() => rb.add("next", async () => {})).not.toThrow();
 });
+
+test("a scope that succeeds waits for a late undo that is already running", async () => {
+	vi.useFakeTimers();
+	const onFailures = vi.fn();
+	const late = deferred<number>();
+	const restored = deferred<void>();
+	const events: string[] = [];
+	const run = withRollback(
+		async (rb) => {
+			const slow = rb.step(
+				"redeem coupon",
+				() => late.promise,
+				async () => {
+					events.push("undo started");
+					await restored.promise;
+					events.push("undo finished");
+				},
+				{ timeout: 5 },
+			);
+			await slow.catch(() => {});
+			late.resolve(42);
+			await Promise.resolve();
+			return "done";
+		},
+		{ onFailures },
+	).then((value) => {
+		events.push("scope returned");
+		return value;
+	});
+	await vi.advanceTimersByTimeAsync(5);
+	expect(events).toEqual(["undo started"]);
+
+	restored.resolve();
+	await expect(run).resolves.toBe("done");
+	expect(events).toEqual(["undo started", "undo finished", "scope returned"]);
+	expect(onFailures).not.toHaveBeenCalled();
+});

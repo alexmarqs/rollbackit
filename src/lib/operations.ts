@@ -10,6 +10,13 @@ import type {
 import { RolledBackError } from "./errors";
 import { deadline, earlier, expired, wait } from "./timeouts";
 
+type InFlight = {
+	description: string;
+	controller: AbortController;
+	/** The step's own timeout fired and its late result is being undone. */
+	undoing?: boolean;
+};
+
 const emptyResult = (): RollbackResult => ({
 	failures: [],
 	pending: [],
@@ -22,10 +29,7 @@ export const createRollbackScope = (
 ) => {
 	const scope = new AbortController();
 	const ops: RollbackOperation[] = [];
-	const inFlight = new Map<
-		Promise<unknown>,
-		{ description: string; controller: AbortController }
-	>();
+	const inFlight = new Map<Promise<unknown>, InFlight>();
 	let state: "open" | "rollingBack" | "closed" = "open";
 	let activeRollback: Promise<RollbackResult> | undefined;
 	let undoTimeout = options.undoTimeout;
@@ -63,8 +67,8 @@ export const createRollbackScope = (
 		);
 	};
 
-	const unsettled = () =>
-		Array.from(inFlight.values(), ({ description }) => description);
+	const unsettled = (entries = Array.from(inFlight.values())) =>
+		entries.map(({ description }) => description);
 
 	// The caller of a timed-out step already saw it fail, so a result that
 	// still arrives is undone at once. A failure is reported, never thrown.
@@ -142,6 +146,7 @@ export const createRollbackScope = (
 				requireOpen();
 				const { timeout, undoTimeout, stopOnFailure } = stepOptions ?? {};
 				const controller = new AbortController();
+				const entry: InFlight = { description, controller };
 				const original = Promise.resolve().then(() => {
 					controller.signal.throwIfAborted();
 					return run(controller.signal);
@@ -167,13 +172,16 @@ export const createRollbackScope = (
 								undoTimeout,
 							};
 							const timedOut = state === "open" && controller.signal.aborted;
-							if (timedOut && !expired(overall)) return undoLate(op);
+							if (timedOut && !expired(overall)) {
+								entry.undoing = true;
+								return undoLate(op);
+							}
 							ops.push(op);
 						},
 						() => {},
 					)
 					.finally(() => inFlight.delete(tracked));
-				inFlight.set(tracked, { description, controller });
+				inFlight.set(tracked, entry);
 				return result;
 			};
 			// Keep detached steps observed even when cancellation rejects their wait.
@@ -194,14 +202,23 @@ export const createRollbackScope = (
 		instance,
 		controller: scope,
 		rollback,
-		finish: () => {
+		finish: async () => {
 			instance.commit();
 			if (state === "open") {
 				state = "closed";
-				if (inFlight.size) {
-					void report({ ...emptyResult(), unsettled: unsettled() });
-					cancel(new RolledBackError());
+				// An undo already running for a timed-out step is awaited, so no
+				// compensation outlives the scope. Forward steps are left behind.
+				const undos: Promise<unknown>[] = [];
+				const running: InFlight[] = [];
+				for (const [tracked, entry] of inFlight) {
+					if (entry.undoing) undos.push(tracked);
+					else running.push(entry);
 				}
+				if (inFlight.size) cancel(new RolledBackError());
+				if (running.length) {
+					void report({ ...emptyResult(), unsettled: unsettled(running) });
+				}
+				await Promise.allSettled(undos);
 			}
 			return activeRollback;
 		},

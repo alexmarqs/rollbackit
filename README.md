@@ -186,6 +186,10 @@ const user = await rb.step(
 its compensation. If `run` rejects, the error propagates. If it succeeds after
 cancellation, the library still has the result it needs for compensation.
 
+A failing step, including one that exceeds its own `timeout`, only rejects that
+`step` call. Rollback starts when the error leaves the `withRollback` callback.
+Catch the error to keep the scope open and continue without the step.
+
 ### Timeouts and cancellation
 
 `timeout` bounds the scope callback. When it expires, active steps are aborted
@@ -204,6 +208,10 @@ takes.
 > Cleanup happens between `timeout` and `totalTimeout`, so set both, and keep
 > `totalTimeout` below the limit of your environment (a serverless function
 > timeout, for example). `totalTimeout` on its own leaves no time to clean up.
+>
+> Settling shares that window. Add a `settleTimeout` shorter than it, or a step
+> that ignores its signal uses the whole window and no compensation runs. With
+> `timeout` alone, rollback waits for such a step indefinitely.
 
 ```
 0 ──────────── timeout ──────────── totalTimeout ──── environment limit
@@ -249,7 +257,8 @@ signal may keep running after the next undo starts.
 
 Await steps that should be committed on scope success. A step still running
 when the scope succeeds is cancelled and reported through `onFailures` as
-`unsettled`.
+`unsettled`. A compensation already running for a timed-out step is awaited
+before `withRollback` returns, within `undoTimeout` and `totalTimeout`.
 
 Cancellation is cooperative. Pass the provided signal into I/O that can honor
 it. A rejected request can still leave remote side effects, and an operation
