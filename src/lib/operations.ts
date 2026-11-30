@@ -1,151 +1,213 @@
 import type {
+	CreateRollbackOptions,
 	Rollback,
 	RollbackFailure,
 	RollbackOperation,
+	RollbackOptions,
 	RollbackResult,
+	WithRollbackOptions,
 } from "../types";
-import { RolledBackError, TimeoutError } from "./errors";
+import { RolledBackError } from "./errors";
+import { deadline, earlier, expired, wait } from "./timeouts";
 
-/**
- * Runs `fn`, passing it an `AbortSignal`. When `timeout` is set, the signal is
- * aborted and the call rejects with `TimeoutError` if `fn` has not settled in
- * time; a `fn` that honors the signal can cancel its in-flight work.
- *
- * @param fn - The forward action; receives the abort signal.
- * @param timeout - Optional deadline in milliseconds.
- * @returns The resolved value of `fn`.
- */
-export const runWithTimeout = async <T>(
-	fn: (signal: AbortSignal) => Promise<T>,
-	timeout: number | undefined,
-): Promise<T> => {
-	const controller = new AbortController();
+const emptyResult = (): RollbackResult => ({
+	failures: [],
+	pending: [],
+	unsettled: [],
+});
 
-	if (timeout === undefined) {
-		return fn(controller.signal);
-	}
+export const createRollbackScope = (
+	options: WithRollbackOptions = {},
+	overall?: ReturnType<typeof deadline>,
+) => {
+	const scope = new AbortController();
+	const ops: RollbackOperation[] = [];
+	const inFlight = new Map<
+		Promise<unknown>,
+		{ description: string; controller: AbortController }
+	>();
+	let state: "open" | "rollingBack" | "closed" = "open";
+	let activeRollback: Promise<RollbackResult> | undefined;
+	let undoTimeout = options.undoTimeout;
 
-	let timer: ReturnType<typeof setTimeout> | undefined;
-
-	try {
-		return await Promise.race([
-			fn(controller.signal),
-			new Promise<never>((_, reject) => {
-				timer = setTimeout(() => {
-					controller.abort();
-					reject(new TimeoutError(timeout));
-				}, timeout);
-			}),
-		]);
-	} finally {
-		if (timer !== undefined) {
-			clearTimeout(timer);
-		}
-	}
-};
-
-/**
- * Runs the rollback operations in reverse order.
- *
- * By default failures are collected and the sequence continues, so a single
- * failing operation does not prevent the rest from running. When
- * `stopOnFailure` is set, the sequence stops at the first failure and
- * the remaining (older) operations are returned as `pending`, un-run.
- *
- * @param ops - The rollback operations to run.
- * @param stopOnFailure - Stop at the first failing operation.
- * @returns The failures and any operations left un-run.
- */
-const runRollback = async (
-	ops: RollbackOperation[],
-	stopOnFailure: boolean,
-): Promise<RollbackResult> => {
-	const failures: RollbackFailure[] = [];
-
-	// run the rollback operations in reverse order
-	for (let i = ops.length - 1; i >= 0; i--) {
-		const op = ops[i];
-		try {
-			await op.rollback();
-		} catch (error) {
-			failures.push({ description: op.description, error });
-
-			// stop at the first failure when requested; the older operations
-			// (indices 0..i-1) were never attempted, so report them as pending.
-			// stop if the run-level flag is set, or if this specific op opted in.
-			if (stopOnFailure || op.stopOnFailure) {
-				return { failures, pending: ops.slice(0, i) };
+	const report = async (result: RollbackResult) => {
+		if (
+			result.failures.length ||
+			result.pending.length ||
+			result.unsettled.length
+		) {
+			try {
+				await options.onFailures?.(result);
+			} catch {
+				// An observer cannot replace the forward error.
 			}
 		}
-	}
+	};
 
-	return { failures, pending: [] };
-};
+	const compensate = (
+		op: RollbackOperation,
+		limit: ReturnType<typeof deadline>,
+	) => {
+		const controller = new AbortController();
+		const timeout = op.undoTimeout ?? undoTimeout;
+		const task = Promise.resolve().then(() => {
+			controller.signal.throwIfAborted();
+			return op.rollback(controller.signal);
+		});
+		return wait(
+			task,
+			earlier(limit, deadline(timeout)),
+			"undo",
+			controller,
+			op.description,
+		);
+	};
 
-const throwIfAlreadyRolledBack = (rolledBack: boolean) => {
-	if (rolledBack) {
-		throw new RolledBackError();
-	}
-};
+	const unsettled = () =>
+		Array.from(inFlight.values(), ({ description }) => description);
 
-/**
- * Creates a new rollback instance.
- *
- * @returns The rollback instance.
- */
-export const createRollback = (): Rollback => {
-	let rolledBack = false;
-	const ops: RollbackOperation[] = [];
+	// The caller of a timed-out step already saw it fail, so a result that
+	// still arrives is undone at once. A failure is reported, never thrown.
+	const undoLate = (op: RollbackOperation) =>
+		compensate(op, overall).catch((error) =>
+			report({
+				...emptyResult(),
+				failures: [{ description: op.description, error }],
+			}),
+		);
 
-	return {
-		add: (description, rollback, options) => {
-			throwIfAlreadyRolledBack(rolledBack);
+	const cancel = (reason: unknown) => {
+		for (const { controller } of inFlight.values()) controller.abort(reason);
+		scope.abort(reason);
+	};
 
-			ops.push({ description, rollback, ...options });
+	const unwind = async (
+		runOptions: RollbackOptions,
+	): Promise<RollbackResult> => {
+		if (inFlight.size) {
+			try {
+				await wait(
+					Promise.allSettled(inFlight.keys()),
+					earlier(overall, deadline(runOptions.settleTimeout)),
+					"settle",
+				);
+			} catch {
+				// Steps still running are reported as unsettled.
+			}
+		}
+
+		const failures: RollbackFailure[] = [];
+		while (ops.length && !expired(overall)) {
+			const op = ops.pop();
+			if (!op) break;
+			try {
+				await compensate(op, overall);
+			} catch (error) {
+				failures.push({ description: op.description, error });
+				if (runOptions.stopOnFailure || op.stopOnFailure) break;
+			}
+		}
+
+		state = "closed";
+		const result = { failures, pending: ops.splice(0), unsettled: unsettled() };
+		void report(result);
+		return result;
+	};
+
+	const rollback = (
+		reason: unknown,
+		runOptions = options,
+	): Promise<RollbackResult> => {
+		if (activeRollback) return activeRollback;
+		if (state !== "open") return Promise.resolve(emptyResult());
+
+		state = "rollingBack";
+		undoTimeout = runOptions.undoTimeout;
+		activeRollback = Promise.resolve().then(() => unwind(runOptions));
+		cancel(reason);
+		return activeRollback;
+	};
+
+	const requireOpen = () => {
+		if (state !== "open") throw new RolledBackError();
+	};
+
+	const instance: Rollback = {
+		add: (description, rollback, operationOptions) => {
+			requireOpen();
+			ops.push({ ...operationOptions, description, rollback });
 		},
-		step: async (description, run, rollback, options) => {
-			// entry guard: reject before running any forward work.
-			throwIfAlreadyRolledBack(rolledBack);
-
-			const result = await runWithTimeout(run, options?.timeout);
-
-			// run() succeeded — register its compensation. If the instance was
-			// rolled back while run() was in flight (e.g. a withRollback timeout),
-			// registering is no longer valid: surface it like any post-rollback add.
-			throwIfAlreadyRolledBack(rolledBack);
-
-			ops.push({
-				description,
-				rollback: () => rollback(result),
-				stopOnFailure: options?.stopOnFailure,
-			});
-
+		step: (description, run, undo, stepOptions) => {
+			const start = async () => {
+				requireOpen();
+				const { timeout, undoTimeout, stopOnFailure } = stepOptions ?? {};
+				const controller = new AbortController();
+				const original = Promise.resolve().then(() => {
+					controller.signal.throwIfAborted();
+					return run(controller.signal);
+				});
+				const result = wait(
+					original,
+					earlier(overall, deadline(timeout)),
+					"step",
+					controller,
+					description,
+				);
+				// Tracked until the result is registered or, after the step's own
+				// timeout, undone. Rollback settles this before it unwinds.
+				const tracked = original
+					.then(
+						(value) => {
+							// Nothing is undone once the scope has closed.
+							if (state === "closed") return;
+							const op = {
+								description,
+								rollback: (signal: AbortSignal) => undo(value, signal),
+								stopOnFailure,
+								undoTimeout,
+							};
+							const timedOut = state === "open" && controller.signal.aborted;
+							if (timedOut && !expired(overall)) return undoLate(op);
+							ops.push(op);
+						},
+						() => {},
+					)
+					.finally(() => inFlight.delete(tracked));
+				inFlight.set(tracked, { description, controller });
+				return result;
+			};
+			// Keep detached steps observed even when cancellation rejects their wait.
+			const result = start();
+			void result.catch(() => {});
 			return result;
 		},
 		commit: () => {
-			if (rolledBack) {
-				// no-op: the instance is already rolled back
-				return;
-			}
-
-			// Seal the current batch: the work so far is now permanent, so we
-			// drop its undo operations. The instance stays open — register the
-			// next batch and commit or roll it back independently.
-			ops.length = 0;
+			if (state === "open") ops.length = 0;
 		},
-		rollback: async (options) => {
-			if (rolledBack) {
-				// no-op: the instance is already rolled back
-				return { failures: [], pending: [] };
+		rollback: async (runOptions) => {
+			if (state !== "open") return emptyResult();
+			return rollback(new RolledBackError(), { ...options, ...runOptions });
+		},
+	};
+
+	return {
+		instance,
+		controller: scope,
+		rollback,
+		finish: () => {
+			instance.commit();
+			if (state === "open") {
+				state = "closed";
+				if (inFlight.size) {
+					void report({ ...emptyResult(), unsettled: unsettled() });
+					cancel(new RolledBackError());
+				}
 			}
-
-			rolledBack = true;
-
-			const result = await runRollback(ops, options?.stopOnFailure ?? false);
-
-			ops.length = 0;
-
-			return result;
+			return activeRollback;
 		},
 	};
 };
+
+/** Creates a manually controlled rollback instance. */
+export const createRollback = (options?: CreateRollbackOptions): Rollback =>
+	createRollbackScope({ ...options }).instance;

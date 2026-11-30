@@ -22,7 +22,7 @@
 - ↩️ **Reverse-order rollback** — compensating operations run newest-first (LIFO), the right order to unwind dependent steps.
 - 🧩 **Two ergonomic APIs** — a `withRollback` scope that cleans up for you, or a `createRollback` instance you drive by hand.
 - 🔗 **Action + rollback in one call** — `step()` runs a forward action and registers its compensation together, registering the rollback only if the action succeeds (and threading its result into the rollback).
-- ⏱️ **Timeouts & cancellation** — bound a single `step` or the whole operation; a `TimeoutError` is thrown and an `AbortSignal` is fired so in-flight work can cancel and **rollback still runs** even when a call hangs.
+- ⏱️ **Timeouts & cancellation** — set budgets for forward work, settling, and compensations. Rollback aborts active steps and compensates late successes.
 - 🛟 **Failure-aware** — collect every rollback failure, or stop at the first; left-over operations are handed back so you can log or retry.
 - 🪢 **Progressive commit** — `commit()` seals the current batch and stays open, so independent units of work can share one flow without sharing fate.
 - 🌐 **Framework agnostic** — plain functions, no runtime lock-in. Works with any stack: Express, Fastify, Next.js, NestJS, serverless, or no framework at all.
@@ -56,7 +56,7 @@ bun add rollbackit
   - [`withRollback` (recommended)](#withrollback-recommended)
   - [`createRollback` (manual control)](#createrollback-manual-control)
   - [Pairing a step with its rollback (`step`)](#pairing-a-step-with-its-rollback-step)
-  - [Timeouts (don't let a hung step skip rollback)](#timeouts-dont-let-a-hung-step-skip-rollback)
+  - [Timeouts and cancellation](#timeouts-and-cancellation)
   - [Committing early (point of no return)](#committing-early-point-of-no-return)
   - [Batches in one flow (progressive commit)](#batches-in-one-flow-progressive-commit)
 - [API](#api)
@@ -84,18 +84,18 @@ const result = await withRollback(async (rb) => {
 
 That's the whole idea: **register a rollback right after each step**. On success, rollbacks are discarded; on failure, they run newest-first and the original error propagates.
 
-Prefer to run the action and register its rollback in one call? Use [`step`](#pairing-a-step-with-its-rollback-step), which also unlocks per-step and whole-operation [timeouts](#timeouts-dont-let-a-hung-step-skip-rollback):
+Prefer to run the action and register its rollback in one call? Use [`step`](#pairing-a-step-with-its-rollback-step), which also unlocks per-step and lifecycle [timeouts](#timeouts-and-cancellation):
 
 ```ts
-const user = await withRollback(async (rb) => {
-  // step runs createUser, and registers the rollback only if it succeeds
-  return rb.step(
+const user = await withRollback(
+  async (rb) => rb.step(
     "create user",
     (signal) => db.createUser(data, { signal }),
     (user) => db.deleteUser(user.id),
-    { timeout: 5_000 },
-  );
-});
+    { timeout: 3_000 },
+  ),
+  { timeout: 5_000, totalTimeout: 10_000 },
+);
 ```
 
 ## When to use it
@@ -119,7 +119,7 @@ const user = await withRollback(async (rb) => {
 ### `withRollback` (recommended)
 
 Wraps your steps in a scope (see [Quick start](#quick-start) above). If the
-callback succeeds, the scope is committed and nothing is rolled back. If it
+callback succeeds, the scope commits registered work. If it
 throws, the registered operations run automatically in reverse order before the
 **original error is re-thrown**. Steps with no side effect to roll back simply don't
 register an `add`.
@@ -133,8 +133,8 @@ await withRollback(
     /* ... */
   },
   {
-    onFailures: ({ failures, pending }) =>
-      logger.warn("rollback incomplete", { failures, pending }),
+    onFailures: ({ failures, pending, unsettled }) =>
+      logger.warn("rollback incomplete", { failures, pending, unsettled }),
   },
 );
 ```
@@ -182,55 +182,79 @@ const user = await rb.step(
 );
 ```
 
-`step` returns whatever `run` returns and calls `rollback` with that value, so you
-don't thread ids through outer variables. If `run` throws, nothing is registered
-and the error propagates (an enclosing `withRollback` then unwinds the *earlier*
-steps). `options` adds `stopOnFailure` (as on `add`) and `timeout` (below).
+`step` returns the result of `run` and passes that value and an undo signal to
+its compensation. If `run` rejects, the error propagates. If it succeeds after
+cancellation, the library still has the result it needs for compensation.
 
-### Timeouts (don't let a hung step skip rollback)
+### Timeouts and cancellation
 
-A slow call is a correctness problem, not just a latency one: if your process is
-killed while a step hangs — a Lambda hitting *its* timeout, a pod `SIGKILL`'d past
-its grace period — control never reaches your `catch`, so **rollback never runs**
-and you leak the resources created so far. Give the work its own deadline that
-fires *first*, a few seconds below the platform's, so the unwind happens while
-you're still alive.
+`timeout` bounds the scope callback. When it expires, active steps are aborted
+and rollback starts: it waits for steps still running, then runs the
+compensations. `totalTimeout` bounds the whole lifecycle, from the start of the
+callback to the end of cleanup. Without `totalTimeout` or `settleTimeout`,
+rollback waits for a step that ignores its signal for as long as that step
+takes.
 
-Bound a single step with `StepOptions.timeout` (as in [Quick start](#quick-start)),
-or the whole operation with `WithRollbackOptions.timeout` — or both. The
-whole-operation budget is the safety net to set under a platform limit; `fn`
-receives an `AbortSignal` to thread into your slow calls:
+> [!IMPORTANT]
+> `totalTimeout` is a hard stop, not cleanup time. When it expires, rollback
+> stops waiting for everything: steps still running are named in `unsettled`, a
+> compensation in progress is recorded in `failures`, and compensations that
+> have yet to start are returned in `pending`.
+>
+> Cleanup happens between `timeout` and `totalTimeout`, so set both, and keep
+> `totalTimeout` below the limit of your environment (a serverless function
+> timeout, for example). `totalTimeout` on its own leaves no time to clean up.
+
+```
+0 ──────────── timeout ──────────── totalTimeout ──── environment limit
+    callback     │   settle and undo      │   report and respond
+```
 
 ```ts
 await withRollback(
   async (rb, signal) => {
     const user = await rb.step(
       "create user",
-      () => api.createUser(payload),
-      (user) => api.deleteUser(user.id),
+      (stepSignal) => api.createUser(payload, { signal: stepSignal }),
+      (user, undoSignal) => api.deleteUser(user.id, { signal: undoSignal }),
+      { timeout: 5_000 },
     );
-    await api.activate(user, { signal }); // thread the scope signal into slow calls
+    await api.activate(user, { signal });
   },
-  { timeout: 25_000 }, // whole-operation budget, a few seconds below the platform limit
+  { timeout: 15_000, settleTimeout: 2_000, undoTimeout: 3_000, totalTimeout: 25_000 },
 );
 ```
 
-Both throw `TimeoutError` (a `RollbackError` subclass); a timed-out `withRollback`
-still unwinds whatever was registered before re-throwing.
+Rollback aborts the scope signal and every active step signal, then waits on
+the original forward promises with `Promise.allSettled()` before unwinding.
+Settling is unlimited by default. Use `settleTimeout: 0` to skip the wait or a
+positive value to cap it. An undo timeout counts as a failure for
+`stopOnFailure`. If the undo has started, its signal is aborted.
+`undoTimeout: 0` records a timeout without invoking the undo.
 
-**Pass the signal into your calls.** A timeout stops you *waiting*, but only the
-`AbortSignal` can stop the in-flight work — and only if your call honors it
-(`fetch(url, { signal })`, most drivers/SDKs). `step` passes it to `run`,
-`withRollback` passes it to `fn` as the second argument; ignore it and the request
-keeps running in the background. (You'll catch `TimeoutError` in practice — the one
-exception is a `run` that rejects *synchronously* on abort, where its own error
-wins the race. Either way nothing is registered, so don't branch cleanup on
-`instanceof TimeoutError`.)
+A step's result is handled by when it arrives:
 
-**A timed-out action is left in an unknown state** — it may have created the
-resource on the server before the abort landed, yet no rollback was registered for
-it. Make such actions **idempotent or reconcilable**, and give the timeout enough
-margin that a genuine success isn't cut off.
+| The result arrives | What happens |
+| --- | --- |
+| While the scope is open | Its compensation is registered. |
+| While the scope is open, after the step's own timeout | It is compensated at once, because the caller already saw the step fail. A failure is reported through `onFailures`. |
+| During rollback, including settling | Its compensation joins the unwind and runs next. |
+| After rollback returned or the scope closed | Nothing runs. The step is named in `unsettled` and recovery is up to the caller. |
+
+Rollback settles a compensation for a timed-out step that is already running
+before it unwinds, within `settleTimeout`. If the shared deadline expires or
+`stopOnFailure` halts the unwind, known unattempted compensations are returned
+in `pending` for caller-managed recovery. An undo that ignores its timeout
+signal may keep running after the next undo starts.
+
+Await steps that should be committed on scope success. A step still running
+when the scope succeeds is cancelled and reported through `onFailures` as
+`unsettled`.
+
+Cancellation is cooperative. Pass the provided signal into I/O that can honor
+it. A rejected request can still leave remote side effects, and an operation
+that ignores cancellation may keep running after a timeout. Cleanup is
+in-memory and is lost on process termination.
 
 ### Committing early (point of no return)
 
@@ -327,47 +351,54 @@ permanent — `rollback()` never reaches past a `commit` line.
 
 ## API
 
-### `createRollback(): Rollback`
+### `createRollback(options?): Rollback`
 
-Creates a rollback instance.
+Creates a manually controlled rollback instance. Pass `{ onFailures }` to
+observe incomplete rollback and a failed compensation for a timed-out step.
 
-| Member | Type | Description |
-| --- | --- | --- |
-| `add(description, rollback, options?)` | `(string, () => Promise<void>, options?: { stopOnFailure?: boolean }) => void` | Register a rollback operation. Pass `{ stopOnFailure: true }` to halt the unwind if *this* operation's rollback throws (see below). Throws `RolledBackError` if called after `rollback` (after `commit` is fine — see below). |
-| `step(description, run, rollback, options?)` | `<T>(string, (signal: AbortSignal) => Promise<T>, (result: T) => Promise<void>, options?: StepOptions) => Promise<T>` | Run `run`, and only if it resolves, register `rollback` (called with `run`'s result); returns `run`'s result. If `run` throws or times out, nothing is registered and the error propagates. Throws `RolledBackError` if called after `rollback`. |
-| `commit()` | `() => void` | Seal the current batch: treat the work so far as permanent and drop its rollbacks. The instance stays open for the next batch. Safe to call multiple times. |
-| `rollback(options?)` | `(options?: RollbackOptions) => Promise<RollbackResult>` | Run the operations registered since the last `commit`, in reverse order, and finalize the instance. Returns the failures and any `pending` (un-run) operations. Safe to call multiple times; subsequent calls are no-ops. |
+| Member | Description |
+| --- | --- |
+| `add(description, undo, options?)` | Register `undo(signal: AbortSignal)`. Options are `stopOnFailure` and `undoTimeout`. |
+| `step(description, run, undo, options?)` | Invoke `run(signal: AbortSignal)` and pair its result with `undo(result, signal: AbortSignal)`. Options are `timeout`, `stopOnFailure` and `undoTimeout`. |
+| `commit()` | Seal the currently registered work and leave the instance open for the next batch. A step that is still running can register its result in the next batch. |
+| `rollback(options?)` | Abort active steps, settle their forward promises, and unwind in reverse registration order. Accepts `stopOnFailure`, `settleTimeout` and `undoTimeout`. Returns a `RollbackResult`. Subsequent calls return an empty result. |
 
-`StepOptions` (extends the per-operation `{ stopOnFailure }`):
+`add` and `step` reject further work with `RolledBackError` once rollback starts.
+Pending operations expose `rollback(signal)` for caller-managed recovery.
 
-| Option | Type | Default | Description |
-| --- | --- | --- | --- |
-| `timeout` | `number` | — | Abort `run` after this many milliseconds and reject with `TimeoutError` (usually — see [notes](#timeouts-dont-let-a-hung-step-skip-rollback)). The `AbortSignal` passed to `run` fires on timeout. No rollback is registered. |
-| `stopOnFailure` | `boolean` | `false` | Halt the unwind if this step's `rollback` throws (per-operation, same as `add`). |
-
-`RollbackOptions`:
-
-| Option | Type | Default | Description |
-| --- | --- | --- | --- |
-| `stopOnFailure` | `boolean` | `false` | Stop at the first rollback operation that throws instead of unwinding the rest. |
-
-`RollbackResult`:
-
-| Field | Type | Description |
-| --- | --- | --- |
-| `failures` | `readonly RollbackFailure[]` | Operations that threw while rolling back (`{ description, error }`). |
-| `pending` | `readonly RollbackOperation[]` | Operations never run because `stopOnFailure` halted early (carries the `rollback` fns, so you can log or retry them). Empty unless an early stop occurred. |
+| `RollbackResult` field | Description |
+| --- | --- |
+| `failures` | Compensation failures and timeouts as `{ description, error }` records. |
+| `pending` | Unattempted compensations in registration order, with their rollback functions. |
+| `unsettled` | Descriptions of steps whose forward promises were still pending when rollback returned. A result they produce later is not compensated. |
 
 ### `withRollback<T>(fn, options?): Promise<T>`
 
-Runs `fn(rollback, signal)` within a scope: commits on success, rolls back in
-reverse order on failure (then re-throws the original error). `WithRollbackOptions`
-extends `RollbackOptions` with:
+Runs `fn(rollback, signal)` within a scope. It commits on success or rolls
+back and rethrows the original error. It accepts the manual rollback options
+and adds the total budget, forward budget and failure observer.
 
-| Option | Type | Description |
-| --- | --- | --- |
-| `timeout` | `number` | Whole-operation budget in ms. If `fn` doesn't settle in time, the scope rolls back and a `TimeoutError` is thrown. `fn` receives an `AbortSignal` (2nd arg) that fires on timeout. Bounds the forward work only, not the unwind. |
-| `onFailures` | `(result: RollbackResult) => void` | Called with the `RollbackResult` when `fn` throws and one or more rollback operations also throw while unwinding. Observation hook — it must not throw; any error it throws is ignored so it can't mask the original error. |
+| Timeout option | Applies to |
+| --- | --- |
+| `WithRollbackOptions.timeout` | Time allowed for the scope callback. |
+| `WithRollbackOptions.totalTimeout` | Shared lifecycle budget for the callback, settling and rollback. |
+| `RollbackOptions.settleTimeout` | Time allowed for tracked forward promises to settle. Zero skips settling. |
+| `RollbackOptions.undoTimeout` | Default time allowed for each compensation. An operation can provide its own `undoTimeout`. |
+| `StepOptions.timeout` | Time allowed for an individual forward step. |
+
+Timeouts are in milliseconds and default to `undefined` for unlimited waiting.
+Use finite values from 0 to 2,147,483,647, the maximum supported delay
+for standard JavaScript timers.
+Zero ends the timed phase immediately. `TimeoutError` exposes `timeout`
+(the configured duration), `phase` (`forward`, `step`, `settle` or `undo`),
+and `description` when a step or undo timed out. A settling timeout is
+reported through the `unsettled` snapshot.
+
+Set `stopOnFailure` on the rollback or an individual compensation to halt the
+ordered unwind after a failure. `onFailures(result)` receives any result with
+failures, pending compensations or unsettled steps. It is called again if the
+compensation for a timed-out step fails. The lifecycle does not wait for the observer and ignores errors
+from it.
 
 ## Behavior notes
 

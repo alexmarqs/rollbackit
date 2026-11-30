@@ -32,11 +32,18 @@ export class RolledBackError extends RollbackError {
 	}
 }
 
-/**
- * Thrown when an operation does not settle within its configured `timeout`.
- */
+/** The phase in which a timeout expired. */
+export type TimeoutPhase = "forward" | "step" | "settle" | "undo";
+
+/** The configured duration, active phase and optional operation description. */
 export class TimeoutError extends RollbackError {
-	constructor(timeout: number, options?: ErrorOptions) {
-		super(`operation timed out after ${timeout}ms`, options);
+	constructor(
+		readonly timeout: number,
+		readonly phase: TimeoutPhase,
+		readonly description?: string,
+	) {
+		const operation =
+			description === undefined ? phase : `${phase} "${description}"`;
+		super(`${operation} timed out after ${timeout}ms`);
 	}
 }
