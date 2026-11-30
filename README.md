@@ -57,10 +57,12 @@ bun add rollbackit
   - [`createRollback` (manual control)](#createrollback-manual-control)
   - [Pairing a step with its rollback (`step`)](#pairing-a-step-with-its-rollback-step)
   - [Timeouts and cancellation](#timeouts-and-cancellation)
+  - [Late and unfinished steps](#late-and-unfinished-steps)
   - [Committing early (point of no return)](#committing-early-point-of-no-return)
   - [Batches in one flow (progressive commit)](#batches-in-one-flow-progressive-commit)
 - [API](#api)
 - [Behavior notes](#behavior-notes)
+- [Upgrading from v1](#upgrading-from-v1)
 - [FAQ](#faq-for-humans-and-ai-agents)
 - [Tech Stack](#tech-stack)
 - [Contributing](#contributing)
@@ -240,7 +242,15 @@ positive value to cap it. An undo timeout counts as a failure for
 `stopOnFailure`. If the undo has started, its signal is aborted.
 `undoTimeout: 0` records a timeout without invoking the undo.
 
-A step's result is handled by when it arrives:
+Cancellation is cooperative. Pass the provided signal into I/O that can honor
+it. A rejected request can still leave remote side effects, and an operation
+that ignores cancellation may keep running after a timeout. Cleanup is
+in-memory and is lost on process termination.
+
+### Late and unfinished steps
+
+A step can finish after its caller stopped waiting for it. Its result is
+handled by when it arrives:
 
 | The result arrives | What happens |
 | --- | --- |
@@ -253,20 +263,16 @@ Rollback settles a compensation for a timed-out step that is already running
 before it unwinds, within `settleTimeout`. If settling stops first, that
 compensation's signal is aborted and it is recorded in `failures`. It is not
 part of the ordered unwind, so its failure does not trigger `stopOnFailure`.
-If the shared deadline expires or
-`stopOnFailure` halts the unwind, known unattempted compensations are returned
-in `pending` for caller-managed recovery. An undo that ignores its timeout
-signal may keep running after the next undo starts.
+
+If the shared deadline expires or `stopOnFailure` halts the unwind, known
+unattempted compensations are returned in `pending` for caller-managed
+recovery. An undo that ignores its timeout signal may keep running after the
+next undo starts.
 
 Await steps that should be committed on scope success. A step still running
 when the scope succeeds is cancelled and reported through `onFailures` as
 `unsettled`. A compensation already running for a timed-out step is awaited
 before `withRollback` returns, within `undoTimeout` and `totalTimeout`.
-
-Cancellation is cooperative. Pass the provided signal into I/O that can honor
-it. A rejected request can still leave remote side effects, and an operation
-that ignores cancellation may keep running after a timeout. Cleanup is
-in-memory and is lost on process termination.
 
 ### Committing early (point of no return)
 
@@ -403,8 +409,9 @@ Use finite values from 0 to 2,147,483,647, the maximum supported delay
 for standard JavaScript timers.
 Zero ends the timed phase immediately. `TimeoutError` exposes `timeout`
 (the configured duration), `phase` (`forward`, `step`, `settle` or `undo`),
-and `description` when a step or undo timed out. A settling timeout is
-reported through the `unsettled` snapshot.
+and `description` when a step or undo timed out. When settling times out,
+steps still running are named in `unsettled`, and a compensation still running
+for a timed-out step is recorded in `failures`.
 
 Set `stopOnFailure` on the rollback or an individual compensation to halt the
 ordered unwind after a failure. `onFailures(result)` receives any result with
@@ -420,6 +427,24 @@ thrown errors and rejections are ignored.
 - **Commit seals, rollback finalizes** — `commit()` seals the current batch and keeps the instance open, so you can register a new batch after it (see [Batches in one flow](#batches-in-one-flow-progressive-commit)). Only `rollback()` finalizes the instance; `add` after a rollback throws `RolledBackError`. Repeat `commit`/`rollback` calls are safe no-ops.
 - **Don't call `rollback()` from inside a step or a compensation** — rollback settles running steps first, so a step's `run`, or an undo, that awaits `rollback()` waits on itself and never finishes. Throw instead: inside `withRollback` the error rolls the scope back, and with `createRollback` the code that awaits the step can call `rollback()`. A `settleTimeout` bounds the wait if it happens anyway.
 - **The original error always wins** — `withRollback` re-throws whatever `fn` threw, never a rollback error. Observe rollback failures via `onFailures` (or the returned `RollbackResult` with `createRollback`).
+
+## Upgrading from v1
+
+Code that only uses `add`, `commit` and `rollback` keeps working. The changes
+are in `step`, timeouts and what `onFailures` receives.
+
+| What changed in v2 | What to do |
+| --- | --- |
+| Rollback waits for steps that are still running, so their late results can be compensated. v1 did not wait. | If you set `timeout` alone, add `totalTimeout` or `settleTimeout`. Otherwise a step that ignores its signal keeps rollback waiting. See [Timeouts and cancellation](#timeouts-and-cancellation). |
+| A step that succeeds after its timeout, or during rollback, is compensated. In v1 nothing was registered for it. | Make sure each step's undo is safe to run even though the `step` call rejected. |
+| A step still running when the scope succeeds is cancelled and reported as `unsettled`. | Await every step you want committed. |
+| `RollbackResult` has a third field, `unsettled`. | Add it wherever you build or compare a result by hand, in test fixtures for example. |
+| `onFailures` is also called for results with only `pending` or `unsettled` entries, and when the compensation for a timed-out step fails. v1 called it only when `failures` was not empty. | Check all three lists in the hook, not only `failures`. |
+| `TimeoutError` carries `timeout`, `phase` and `description`, and its message names the phase (`step "create user" timed out after 5000ms`). | Read the fields in place of matching the v1 message `operation timed out after …`. |
+| Calling `rollback()` from inside a step's `run` or a compensation waits on itself. | Throw instead. See [Behavior notes](#behavior-notes). |
+
+New and optional: `totalTimeout`, `settleTimeout` and `undoTimeout`, an
+`AbortSignal` passed to every compensation, and `createRollback({ onFailures })`.
 
 ## FAQ (For humans and AI agents)
 
@@ -442,7 +467,7 @@ Don't call `add`. Only register a rollback for steps that created a side effect 
 Yes to all — it ships both ESM and CJS builds with full type declarations, targets Node 18+, and has no Node-specific dependencies, so it runs in the browser too.
 
 **Is it safe to call `rollback()` or `commit()` more than once?**
-Yes. `commit()` is repeatable — each call seals the current batch and leaves the instance open for more (see [Batches in one flow](#batches-in-one-flow-progressive-commit)). `rollback()` finalizes the instance and subsequent calls are no-ops (returning an empty result). Only `add()` after a `rollback()` throws — `RolledBackError`.
+Yes. `commit()` is repeatable — each call seals the current batch and leaves the instance open for more (see [Batches in one flow](#batches-in-one-flow-progressive-commit)). `rollback()` finalizes the instance and subsequent calls are no-ops (returning an empty result). After a `rollback()`, `add()` throws and `step()` rejects with `RolledBackError`.
 
 ## Tech Stack
 
