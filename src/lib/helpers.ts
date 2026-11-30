@@ -9,7 +9,7 @@ export const withRollback = async <T>(
 ): Promise<T> => {
 	options = { ...options };
 
-	const overall = deadline(options.totalTimeout);
+	const overall = deadline(options.hardTimeout);
 	const scope = createRollbackScope(options, overall);
 	// Aborted by a forward timeout only. A callback may roll back manually and
 	// still return a result, so this stays separate from the scope signal.

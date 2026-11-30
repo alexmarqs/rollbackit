@@ -95,12 +95,12 @@ export type WithRollbackOptions = RollbackOptions &
 		/** Budget for the scope callback in milliseconds. Defaults to unlimited. */
 		timeout?: number;
 		/**
-		 * Total budget for the callback, settling and rollback in milliseconds.
-		 * A hard stop: when it expires, rollback no longer waits. Running steps
+		 * Hard limit for the whole lifecycle (callback, settling and rollback) in
+		 * milliseconds. When it expires, rollback no longer waits. Running steps
 		 * are named in `unsettled`, a compensation in progress is recorded in
 		 * `failures` and those not yet started are returned in `pending`. Cleanup
 		 * happens between `timeout` and this value, so set both. Defaults to
 		 * unlimited.
 		 */
-		totalTimeout?: number;
+		hardTimeout?: number;
 	};

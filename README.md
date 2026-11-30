@@ -96,7 +96,7 @@ const user = await withRollback(
     (user) => db.deleteUser(user.id),
     { timeout: 3_000 },
   ),
-  { timeout: 5_000, totalTimeout: 10_000 },
+  { timeout: 5_000, hardTimeout: 10_000 },
 );
 ```
 
@@ -196,27 +196,27 @@ Catch the error to keep the scope open and continue without the step.
 
 `timeout` bounds the scope callback. When it expires, active steps are aborted
 and rollback starts: it waits for steps still running, then runs the
-compensations. `totalTimeout` bounds the whole lifecycle, from the start of the
-callback to the end of cleanup. Without `totalTimeout` or `settleTimeout`,
+compensations. `hardTimeout` bounds the whole lifecycle, from the start of the
+callback to the end of cleanup. Without `hardTimeout` or `settleTimeout`,
 rollback waits for a step that ignores its signal for as long as that step
 takes.
 
 > [!IMPORTANT]
-> `totalTimeout` is a hard stop, not cleanup time. When it expires, rollback
+> `hardTimeout` is a hard stop, not cleanup time. When it expires, rollback
 > stops waiting for everything: steps still running are named in `unsettled`, a
 > compensation in progress is recorded in `failures`, and compensations that
 > have yet to start are returned in `pending`.
 >
-> Cleanup happens between `timeout` and `totalTimeout`, so set both, and keep
-> `totalTimeout` below the limit of your environment (a serverless function
-> timeout, for example). `totalTimeout` on its own leaves no time to clean up.
+> Cleanup happens between `timeout` and `hardTimeout`, so set both, and keep
+> `hardTimeout` below the limit of your environment (a serverless function
+> timeout, for example). `hardTimeout` on its own leaves no time to clean up.
 >
 > Settling shares that window. Add a `settleTimeout` shorter than it, or a step
 > that ignores its signal uses the whole window and no compensation runs. With
 > `timeout` alone, rollback waits for such a step indefinitely.
 
 ```
-0 ──────────── timeout ──────────── totalTimeout ──── environment limit
+0 ──────────── timeout ──────────── hardTimeout ──── environment limit
     callback     │   settle and undo      │   report and respond
 ```
 
@@ -231,7 +231,7 @@ await withRollback(
     );
     await api.activate(user, { signal });
   },
-  { timeout: 15_000, settleTimeout: 2_000, undoTimeout: 3_000, totalTimeout: 25_000 },
+  { timeout: 15_000, settleTimeout: 2_000, undoTimeout: 3_000, hardTimeout: 25_000 },
 );
 ```
 
@@ -256,7 +256,7 @@ handled by when it arrives:
 | --- | --- |
 | While the scope is open | Its compensation is registered. |
 | While the scope is open, after the step's own timeout | It is compensated at once, because the caller already saw the step fail. A failure is reported through `onFailures`. |
-| During rollback, including settling | Its compensation joins the unwind and runs next. If the unwind stops first (`stopOnFailure` or `totalTimeout`), it is returned in `pending`. |
+| During rollback, including settling | Its compensation joins the unwind and runs next. If the unwind stops first (`stopOnFailure` or `hardTimeout`), it is returned in `pending`. |
 | After rollback returned or the scope closed | Nothing runs. The step is named in `unsettled` and recovery is up to the caller. |
 
 Rollback settles a compensation for a timed-out step that is already running
@@ -272,7 +272,7 @@ next undo starts.
 Await steps that should be committed on scope success. A step still running
 when the scope succeeds is cancelled and reported through `onFailures` as
 `unsettled`. A compensation already running for a timed-out step is awaited
-before `withRollback` returns, within `undoTimeout` and `totalTimeout`.
+before `withRollback` returns, within `undoTimeout` and `hardTimeout`.
 
 ### Committing early (point of no return)
 
@@ -394,12 +394,12 @@ Pending operations expose `rollback(signal)` for caller-managed recovery.
 
 Runs `fn(rollback, signal)` within a scope. It commits on success or rolls
 back and rethrows the original error. It accepts the manual rollback options
-and adds the total budget, forward budget and failure observer.
+and adds the forward budget, the hard timeout and the failure observer.
 
 | Timeout option | Applies to |
 | --- | --- |
 | `WithRollbackOptions.timeout` | Time allowed for the scope callback. |
-| `WithRollbackOptions.totalTimeout` | Shared lifecycle budget for the callback, settling and rollback. |
+| `WithRollbackOptions.hardTimeout` | Shared lifecycle budget for the callback, settling and rollback. |
 | `RollbackOptions.settleTimeout` | Time allowed for tracked forward promises to settle. Zero skips settling. |
 | `RollbackOptions.undoTimeout` | Default time allowed for each compensation. An operation can provide its own `undoTimeout`. |
 | `StepOptions.timeout` | Time allowed for an individual forward step. |
@@ -435,7 +435,7 @@ are in `step`, timeouts and what `onFailures` receives.
 
 | What changed in v2 | What to do |
 | --- | --- |
-| Rollback waits for steps that are still running, so their late results can be compensated. v1 did not wait. | If you set `timeout` alone, add `totalTimeout` or `settleTimeout`. Otherwise a step that ignores its signal keeps rollback waiting. See [Timeouts and cancellation](#timeouts-and-cancellation). |
+| Rollback waits for steps that are still running, so their late results can be compensated. v1 did not wait. | If you set `timeout` alone, add `hardTimeout` or `settleTimeout`. Otherwise a step that ignores its signal keeps rollback waiting. See [Timeouts and cancellation](#timeouts-and-cancellation). |
 | A step that succeeds after its timeout, or during rollback, is compensated. In v1 nothing was registered for it. | Make sure each step's undo is safe to run even though the `step` call rejected. |
 | A step still running when the scope succeeds is cancelled and reported as `unsettled`. | Await every step you want committed. |
 | `RollbackResult` has a third field, `unsettled`. | Add it wherever you build or compare a result by hand, in test fixtures for example. |
@@ -443,7 +443,7 @@ are in `step`, timeouts and what `onFailures` receives.
 | `TimeoutError` carries `timeout`, `phase` and `description`, and its message names the phase (`step "create user" timed out after 5000ms`). | Read the fields in place of matching the v1 message `operation timed out after …`. |
 | Calling `rollback()` from inside a step's `run` or a compensation waits on itself. | Throw instead. See [Behavior notes](#behavior-notes). |
 
-New and optional: `totalTimeout`, `settleTimeout` and `undoTimeout`, an
+New and optional: `hardTimeout`, `settleTimeout` and `undoTimeout`, an
 `AbortSignal` passed to every compensation, and `createRollback({ onFailures })`.
 
 ## FAQ (For humans and AI agents)

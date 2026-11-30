@@ -239,7 +239,7 @@ test("the overall deadline caps settling and reports pending and unsettled work 
 			await Promise.resolve();
 			throw original;
 		},
-		{ totalTimeout: 20, settleTimeout: 100, onFailures },
+		{ hardTimeout: 20, settleTimeout: 100, onFailures },
 	);
 	const assertion = expect(run).rejects.toBe(original);
 
@@ -267,7 +267,7 @@ test("forward and undo consume the same overall budget even with longer phase li
 			await new Promise((resolve) => setTimeout(resolve, 15));
 			throw original;
 		},
-		{ totalTimeout: 20, timeout: 100, undoTimeout: 100, onFailures },
+		{ hardTimeout: 20, timeout: 100, undoTimeout: 100, onFailures },
 	);
 	const assertion = expect(run).rejects.toBe(original);
 	await vi.advanceTimersByTimeAsync(20);
@@ -298,7 +298,7 @@ test("exhausting the overall budget in forward execution leaves registered undo 
 			rb.add("registered", undo);
 			await new Promise(() => {});
 		},
-		{ totalTimeout: 10, onFailures },
+		{ hardTimeout: 10, onFailures },
 	);
 	const assertion = expect(run).rejects.toMatchObject({
 		timeout: 10,
@@ -325,7 +325,7 @@ test("accepts the maximum timer value", async () => {
 					{ timeout: 2_147_483_647 },
 				);
 			},
-			{ totalTimeout: 2_147_483_647 },
+			{ hardTimeout: 2_147_483_647 },
 		),
 	).resolves.toBe("ok");
 });
@@ -396,7 +396,7 @@ test("a late result observed during settling remains pending if settling exhaust
 			await Promise.resolve();
 			throw original;
 		},
-		{ totalTimeout: 20, onFailures },
+		{ hardTimeout: 20, onFailures },
 	);
 	const assertion = expect(run).rejects.toBe(original);
 	await vi.advanceTimersByTimeAsync(5);
@@ -434,7 +434,7 @@ test("a result observed during an undo remains pending when the overall deadline
 			await Promise.resolve();
 			throw original;
 		},
-		{ totalTimeout: 20, settleTimeout: 0, onFailures },
+		{ hardTimeout: 20, settleTimeout: 0, onFailures },
 	);
 	const assertion = expect(run).rejects.toBe(original);
 	await vi.advanceTimersByTimeAsync(5);
@@ -450,7 +450,7 @@ test("a result observed during an undo remains pending when the overall deadline
 	});
 });
 
-test("a forward timeout without a total budget still undoes registered work", async () => {
+test("a forward timeout without a hard timeout still undoes registered work", async () => {
 	vi.useFakeTimers();
 	const undo = vi.fn(async () => {});
 	const run = withRollback(
@@ -726,7 +726,7 @@ test("a timer that fires before performance.now() reaches the deadline leaves un
 				void rb.step("hang", () => new Promise<never>(() => {}), undo);
 				throw forward;
 			},
-			{ totalTimeout: 10, onFailures },
+			{ hardTimeout: 10, onFailures },
 		);
 		const rejected = expect(run).rejects.toBe(forward);
 		// Node's timer clock can lag performance.now(), so the settle timer may
