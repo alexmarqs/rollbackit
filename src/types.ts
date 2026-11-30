@@ -49,9 +49,10 @@ export type RollbackOptions = {
 /** Options for observing incomplete recovery. */
 export type CreateRollbackOptions = {
 	/**
-	 * Receives rollback results with failures, pending operations or unsettled
-	 * steps. Called again if the compensation for a timed-out step fails.
-	 * Errors from this hook are ignored.
+	 * Observes incomplete recovery. Called with any result that has failures,
+	 * pending operations or unsettled steps, including when the compensation for
+	 * a timed-out step fails. Not awaited, so it may still be running when the
+	 * scope settles. It may be async; thrown errors and rejections are ignored.
 	 */
 	onFailures?: (result: RollbackResult) => void;
 };

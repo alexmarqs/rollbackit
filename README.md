@@ -405,9 +405,10 @@ reported through the `unsettled` snapshot.
 
 Set `stopOnFailure` on the rollback or an individual compensation to halt the
 ordered unwind after a failure. `onFailures(result)` receives any result with
-failures, pending compensations or unsettled steps. It is called again if the
-compensation for a timed-out step fails. The lifecycle does not wait for the observer and ignores errors
-from it.
+failures, pending compensations or unsettled steps, including when the
+compensation for a timed-out step fails. The lifecycle does not wait for it, so
+an async observer may still be running when the scope settles. It may be async;
+thrown errors and rejections are ignored.
 
 ## Behavior notes
 
