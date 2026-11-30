@@ -160,28 +160,30 @@ export const createRollbackScope = (
 					description,
 				);
 				// Tracked until the result is registered or, after the step's own
-				// timeout, undone. Rollback settles this before it unwinds.
-				const tracked = original
-					.then(
-						(value) => {
-							// Nothing is undone once the scope has closed.
-							if (state === "closed") return;
-							const op = {
-								description,
-								rollback: (signal: AbortSignal) => undo(value, signal),
-								stopOnFailure,
-								undoTimeout,
-							};
-							const timedOut = state === "open" && controller.signal.aborted;
-							if (timedOut && !expired(overall)) {
-								entry.undoing = true;
-								return undoLate(op);
-							}
-							ops.push(op);
-						},
-						() => {},
-					)
-					.finally(() => inFlight.delete(tracked));
+				// timeout, undone. Rollback settles this before it unwinds. The entry
+				// is removed in the same callback that registers the undo, so finish()
+				// never reports a committed step as unsettled.
+				const untrack = () => {
+					inFlight.delete(tracked);
+				};
+				const tracked: Promise<void> = original.then((value) => {
+					// Nothing is undone once the scope has closed.
+					if (state !== "closed") {
+						const op = {
+							description,
+							rollback: (signal: AbortSignal) => undo(value, signal),
+							stopOnFailure,
+							undoTimeout,
+						};
+						const timedOut = state === "open" && controller.signal.aborted;
+						if (timedOut && !expired(overall)) {
+							entry.undoing = true;
+							return undoLate(op).finally(untrack);
+						}
+						ops.push(op);
+					}
+					untrack();
+				}, untrack);
 				inFlight.set(tracked, entry);
 				return result;
 			};

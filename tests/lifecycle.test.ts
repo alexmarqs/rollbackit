@@ -151,7 +151,9 @@ test("a late undo that becomes ready during unwind waits for the active undo", a
 	const rollback = rb.rollback({ settleTimeout: 0 });
 	await unwindStarted.promise;
 	late.resolve(42);
-	await Promise.resolve();
+	// A full event-loop turn: long enough for the late result to reach an undo
+	// if the unwind did not wait for the active one.
+	await new Promise((resolve) => setTimeout(resolve));
 	expect(undo).not.toHaveBeenCalled();
 	releaseUndo.resolve();
 	await rollback;
@@ -661,4 +663,51 @@ test("an onFailures hook that awaits rollback does not deadlock a failing late u
 		unsettled: [],
 	});
 	expect(older).toHaveBeenCalledOnce();
+});
+
+test("a detached step committed by scope success is not reported as unsettled", async () => {
+	let committed = 0;
+	let reported = 0;
+	for (let ticks = 0; ticks <= 12; ticks++) {
+		const onFailures = vi.fn();
+		let outcome: unknown;
+		await withRollback(
+			async (rb) => {
+				rb.step(
+					"detached",
+					async () => {
+						for (let i = 0; i < 6; i++) await Promise.resolve();
+						return 42;
+					},
+					async () => {},
+				).then(
+					(value) => {
+						outcome = value;
+					},
+					(error) => {
+						outcome = error;
+					},
+				);
+				for (let i = 0; i < ticks; i++) await Promise.resolve();
+			},
+			{ onFailures },
+		);
+		await new Promise((resolve) => setTimeout(resolve));
+		// The step's result reaches the caller in the same microtask batch that
+		// registers its undo, so a resolved step was committed with the scope.
+		if (outcome === 42) {
+			committed++;
+			expect(onFailures, `after ${ticks} ticks`).not.toHaveBeenCalled();
+		} else {
+			reported++;
+			expect(outcome).toBeInstanceOf(RolledBackError);
+			expect(onFailures).toHaveBeenCalledExactlyOnceWith({
+				failures: [],
+				pending: [],
+				unsettled: ["detached"],
+			});
+		}
+	}
+	expect(committed).toBeGreaterThan(0);
+	expect(reported).toBeGreaterThan(0);
 });
