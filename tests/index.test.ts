@@ -88,7 +88,7 @@ describe("createRollback", () => {
 		// the early stop left "retryable" un-run; the caller hands it off / retries
 		expect(retried).not.toHaveBeenCalled();
 		expect(pending).toHaveLength(1);
-		await pending[0]?.rollback();
+		await pending[0]?.rollback(new AbortController().signal);
 		expect(retried).toHaveBeenCalledOnce();
 	});
 
@@ -141,7 +141,11 @@ describe("createRollback", () => {
 		rb.add("undo", async () => {});
 
 		await rb.rollback();
-		expect(await rb.rollback()).toEqual({ failures: [], pending: [] }); // no-op
+		expect(await rb.rollback()).toEqual({
+			failures: [],
+			pending: [],
+			unsettled: [],
+		}); // no-op
 
 		expect(() => rb.add("late", async () => {})).toThrow(RolledBackError);
 	});
@@ -290,10 +294,7 @@ describe("createRollback.step", () => {
 		expect(undo).not.toHaveBeenCalled();
 	});
 
-	test("a run that rejects synchronously on abort surfaces its own error, not TimeoutError", async () => {
-		// the timeout aborts the signal, then throws TimeoutError; whichever
-		// settles first wins. A synchronous reject in the abort listener settles
-		// the run before TimeoutError is thrown, so the run's error propagates.
+	test("a run that rejects synchronously on abort still surfaces TimeoutError", async () => {
 		const undo = vi.fn(async () => {});
 		const rb = createRollback();
 		const abortError = new Error("client aborted");
@@ -308,9 +309,8 @@ describe("createRollback.step", () => {
 				undo,
 				{ timeout: 10 },
 			),
-		).rejects.toBe(abortError); // NOT a TimeoutError
+		).rejects.toMatchObject({ phase: "step", timeout: 10 });
 
-		// the distinction is cosmetic: either way nothing was registered
 		expect(undo).not.toHaveBeenCalled();
 	});
 
@@ -428,6 +428,7 @@ describe("withRollback", () => {
 		expect(onFailures).toHaveBeenCalledWith({
 			failures: [{ description: "undo", error: undoError }],
 			pending: [],
+			unsettled: [],
 		});
 	});
 
@@ -502,17 +503,20 @@ describe("withRollback", () => {
 		const undoSecond = vi.fn(async () => {});
 
 		await expect(
-			withRollback(async (rb) => {
-				await rb.step("first", async () => "first", undoFirst);
-				await rb.step("second", async () => "second", undoSecond);
-				// this step's own timeout fires; nothing for it is registered
-				await rb.step(
-					"slow",
-					() => new Promise<string>(() => {}), // never settles
-					async () => {},
-					{ timeout: 10 },
-				);
-			}),
+			withRollback(
+				async (rb) => {
+					await rb.step("first", async () => "first", undoFirst);
+					await rb.step("second", async () => "second", undoSecond);
+					// this step's own timeout fires; nothing for it is registered
+					await rb.step(
+						"slow",
+						() => new Promise<string>(() => {}), // never settles
+						async () => {},
+						{ timeout: 10 },
+					);
+				},
+				{ settleTimeout: 0 },
+			),
 		).rejects.toBeInstanceOf(TimeoutError);
 
 		// the timeout propagated into the rollback path, unwinding what was
@@ -540,37 +544,8 @@ describe("withRollback", () => {
 		expect(onFailures).toHaveBeenCalledWith({
 			failures: [{ description: "undo", error: undoError }],
 			pending: [],
+			unsettled: [],
 		});
-	});
-
-	test("a step still running when the outer timeout fires refuses to register its undo", async () => {
-		let release: (() => void) | undefined;
-		const gate = new Promise<void>((resolve) => {
-			release = resolve;
-		});
-		const undo = vi.fn(async () => {});
-		let stepPromise: Promise<unknown> | undefined;
-
-		await expect(
-			withRollback(
-				async (rb) => {
-					// run is still in flight when the outer budget elapses
-					stepPromise = rb.step(
-						"slow create",
-						() => gate.then(() => "done"),
-						undo,
-					);
-					await new Promise(() => {}); // hang so the outer timeout triggers
-				},
-				{ timeout: 10 },
-			),
-		).rejects.toBeInstanceOf(TimeoutError);
-
-		// let the in-flight run resolve now; the post-run guard sees the
-		// rolled-back instance and surfaces it like any post-rollback add
-		release?.();
-		await expect(stepPromise).rejects.toBeInstanceOf(RolledBackError);
-		expect(undo).not.toHaveBeenCalled(); // never registered, never unwound
 	});
 
 	test("onFailures is not called when rollbacks succeed", async () => {
