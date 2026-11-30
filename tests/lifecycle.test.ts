@@ -712,7 +712,7 @@ test("a detached step committed by scope success is not reported as unsettled", 
 	expect(reported).toBeGreaterThan(0);
 });
 
-test("a timer that fires before the deadline does not end the phase early", async () => {
+test("a timer that fires before performance.now() reaches the deadline leaves unstarted undos pending", async () => {
 	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
 	let now = 1_000;
 	const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
@@ -730,11 +730,10 @@ test("a timer that fires before the deadline does not end the phase early", asyn
 		);
 		const rejected = expect(run).rejects.toBe(forward);
 		// Node's timer clock can lag performance.now(), so the settle timer may
-		// fire while the shared deadline is still half a millisecond away.
+		// fire while the shared deadline is still half a millisecond away. The
+		// timer wins: the unwind must not start an undo with no time left.
 		now = 1_009.5;
 		await vi.advanceTimersByTimeAsync(10);
-		now = 1_010;
-		await vi.advanceTimersByTimeAsync(1);
 		await rejected;
 		expect(undo).not.toHaveBeenCalled();
 		expect(onFailures).toHaveBeenCalledOnce();
@@ -747,4 +746,24 @@ test("a timer that fires before the deadline does not end the phase early", asyn
 	} finally {
 		clock.mockRestore();
 	}
+});
+
+test("timeouts fire under fake timers that leave performance.now() real", async () => {
+	// Vitest 1.x fakes setTimeout but not performance by default.
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+	const undo = vi.fn(async () => {});
+	const run = withRollback(
+		async (rb) => {
+			rb.add("registered", undo);
+			await new Promise(() => {});
+		},
+		{ timeout: 10_000 },
+	);
+	const rejected = expect(run).rejects.toMatchObject({
+		phase: "forward",
+		timeout: 10_000,
+	});
+	await vi.advanceTimersByTimeAsync(20_000);
+	await rejected;
+	expect(undo).toHaveBeenCalledOnce();
 });
