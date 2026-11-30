@@ -61,9 +61,14 @@ export const wait = <T>(
 		signal?.addEventListener("abort", onAbort, { once: true });
 		if (!limit) return;
 
-		const remaining = limit.at - performance.now();
-		const onTimeout = () => timeOut(limit.timeout);
-		if (remaining <= 0) onTimeout();
-		else timer = setTimeout(onTimeout, Math.ceil(remaining));
+		// Node's timer clock can lag performance.now(), so a timer may fire before
+		// the deadline. Re-arm for the rest, so a phase never ends before
+		// `expired` agrees.
+		const arm = () => {
+			const remaining = limit.at - performance.now();
+			if (remaining <= 0) timeOut(limit.timeout);
+			else timer = setTimeout(arm, Math.ceil(remaining));
+		};
+		arm();
 	});
 };

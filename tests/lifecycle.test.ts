@@ -711,3 +711,40 @@ test("a detached step committed by scope success is not reported as unsettled", 
 	expect(committed).toBeGreaterThan(0);
 	expect(reported).toBeGreaterThan(0);
 });
+
+test("a timer that fires before the deadline does not end the phase early", async () => {
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+	let now = 1_000;
+	const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
+	try {
+		const onFailures = vi.fn();
+		const undo = vi.fn(async () => {});
+		const forward = new Error("forward");
+		const run = withRollback(
+			async (rb) => {
+				rb.add("registered", undo);
+				void rb.step("hang", () => new Promise<never>(() => {}), undo);
+				throw forward;
+			},
+			{ totalTimeout: 10, onFailures },
+		);
+		const rejected = expect(run).rejects.toBe(forward);
+		// Node's timer clock can lag performance.now(), so the settle timer may
+		// fire while the shared deadline is still half a millisecond away.
+		now = 1_009.5;
+		await vi.advanceTimersByTimeAsync(10);
+		now = 1_010;
+		await vi.advanceTimersByTimeAsync(1);
+		await rejected;
+		expect(undo).not.toHaveBeenCalled();
+		expect(onFailures).toHaveBeenCalledOnce();
+		const [result] = onFailures.mock.calls[0] as [RollbackResult];
+		expect(result.failures).toEqual([]);
+		expect(result.pending.map(({ description }) => description)).toEqual([
+			"registered",
+		]);
+		expect(result.unsettled).toEqual(["hang"]);
+	} finally {
+		clock.mockRestore();
+	}
+});
