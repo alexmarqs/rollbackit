@@ -250,7 +250,10 @@ A step's result is handled by when it arrives:
 | After rollback returned or the scope closed | Nothing runs. The step is named in `unsettled` and recovery is up to the caller. |
 
 Rollback settles a compensation for a timed-out step that is already running
-before it unwinds, within `settleTimeout`. If the shared deadline expires or
+before it unwinds, within `settleTimeout`. If settling stops first, that
+compensation's signal is aborted and it is recorded in `failures`. It is not
+part of the ordered unwind, so its failure does not trigger `stopOnFailure`.
+If the shared deadline expires or
 `stopOnFailure` halts the unwind, known unattempted compensations are returned
 in `pending` for caller-managed recovery. An undo that ignores its timeout
 signal may keep running after the next undo starts.
@@ -379,7 +382,7 @@ Pending operations expose `rollback(signal)` for caller-managed recovery.
 | --- | --- |
 | `failures` | Compensation failures and timeouts as `{ description, error }` records. |
 | `pending` | Unattempted compensations in registration order, with their rollback functions. |
-| `unsettled` | Descriptions of steps rollback stopped waiting for: a step whose forward promise was still pending (a result it produces later is not compensated), or a timed-out step whose late compensation was still running. |
+| `unsettled` | Descriptions of steps whose forward promises were still pending when rollback returned. A result they produce later is not compensated. |
 
 ### `withRollback<T>(fn, options?): Promise<T>`
 
@@ -415,6 +418,7 @@ thrown errors and rejections are ignored.
 - **Reverse order** — rollbacks run newest-first (LIFO), the correct order to unwind dependent steps.
 - **Failures don't stop the sequence** — by default a throwing rollback operation is collected into `result.failures` and the remaining operations still run. Set `stopOnFailure: true` to halt at the first failure; the older, un-run operations are returned in `result.pending` (use this only when compensations are ordered dependencies). You can also set it per operation via `add(description, rollback, { stopOnFailure: true })` to halt only if that specific operation's rollback throws; the run-level flag, when `true`, halts on every failure regardless.
 - **Commit seals, rollback finalizes** — `commit()` seals the current batch and keeps the instance open, so you can register a new batch after it (see [Batches in one flow](#batches-in-one-flow-progressive-commit)). Only `rollback()` finalizes the instance; `add` after a rollback throws `RolledBackError`. Repeat `commit`/`rollback` calls are safe no-ops.
+- **Don't call `rollback()` from inside a step or a compensation** — rollback settles running steps first, so a step's `run`, or an undo, that awaits `rollback()` waits on itself and never finishes. Throw instead: inside `withRollback` the error rolls the scope back, and with `createRollback` the code that awaits the step can call `rollback()`. A `settleTimeout` bounds the wait if it happens anyway.
 - **The original error always wins** — `withRollback` re-throws whatever `fn` threw, never a rollback error. Observe rollback failures via `onFailures` (or the returned `RollbackResult` with `createRollback`).
 
 ## FAQ (For humans and AI agents)

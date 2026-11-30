@@ -767,3 +767,82 @@ test("timeouts fire under fake timers that leave performance.now() real", async 
 	await rejected;
 	expect(undo).toHaveBeenCalledOnce();
 });
+
+test("rollback aborts a late undo it stops waiting for and records it as a failure", async () => {
+	vi.useFakeTimers();
+	const onFailures = vi.fn();
+	const rb = createRollback({ onFailures });
+	const late = deferred<number>();
+	const older = vi.fn(async () => {});
+	let undoSignal: AbortSignal | undefined;
+	rb.add("older", older);
+	const slow = rb.step(
+		"slow",
+		() => late.promise,
+		async (_value, signal) => {
+			undoSignal = signal;
+			await new Promise(() => {});
+		},
+		{ timeout: 5 },
+	);
+	const caught = expect(slow).rejects.toMatchObject({ phase: "step" });
+	await vi.advanceTimersByTimeAsync(5);
+	await caught;
+	late.resolve(42);
+	await vi.advanceTimersByTimeAsync(0);
+	expect(undoSignal?.aborted).toBe(false);
+
+	const rolling = rb.rollback({ settleTimeout: 10 });
+	await vi.advanceTimersByTimeAsync(10);
+	const result = await rolling;
+	expect(undoSignal?.aborted).toBe(true);
+	expect(undoSignal?.reason).toMatchObject({ phase: "settle" });
+	expect(older).toHaveBeenCalledOnce();
+	expect(result).toEqual({
+		failures: [
+			{
+				description: "slow",
+				error: expect.objectContaining({ phase: "settle" }),
+			},
+		],
+		pending: [],
+		unsettled: [],
+	});
+	await vi.advanceTimersByTimeAsync(0);
+	expect(onFailures).toHaveBeenCalledExactlyOnceWith(result);
+});
+
+test("a late undo that fails during rollback is reported in the rollback result", async () => {
+	vi.useFakeTimers();
+	const onFailures = vi.fn();
+	const rb = createRollback({ onFailures });
+	const late = deferred<number>();
+	const failUndo = deferred<void>();
+	const undoError = new Error("late cleanup");
+	const slow = rb.step(
+		"slow",
+		() => late.promise,
+		async () => {
+			await failUndo.promise;
+			throw undoError;
+		},
+		{ timeout: 5 },
+	);
+	const caught = expect(slow).rejects.toMatchObject({ phase: "step" });
+	await vi.advanceTimersByTimeAsync(5);
+	await caught;
+	late.resolve(42);
+	await vi.advanceTimersByTimeAsync(0);
+
+	const rolling = rb.rollback();
+	await vi.advanceTimersByTimeAsync(0);
+	failUndo.resolve();
+	const result = await rolling;
+	expect(result).toEqual({
+		failures: [{ description: "slow", error: undoError }],
+		pending: [],
+		unsettled: [],
+	});
+	await vi.advanceTimersByTimeAsync(0);
+	expect(onFailures).toHaveBeenCalledExactlyOnceWith(result);
+});

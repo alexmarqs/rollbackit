@@ -29,9 +29,8 @@ export type RollbackResult = {
 	/** Unattempted compensations, in registration order. */
 	pending: readonly RollbackOperation[];
 	/**
-	 * Descriptions of steps rollback stopped waiting for: a forward step still
-	 * running, whose later result is not compensated, or a timed-out step whose
-	 * late compensation was still running.
+	 * Descriptions of forward steps still running when rollback returned. A
+	 * result they produce later is not compensated.
 	 */
 	unsettled: readonly string[];
 };
@@ -67,7 +66,9 @@ export type Rollback = {
 	) => void;
 	/**
 	 * Cancel active steps, settle their original promises and unwind in reverse
-	 * registration order. Subsequent calls return an empty result.
+	 * registration order. Subsequent calls return an empty result. Do not call it
+	 * from inside a step's `run` or a compensation: settling would wait on the
+	 * caller. Throw instead.
 	 */
 	rollback: (options?: RollbackOptions) => Promise<RollbackResult>;
 	/** Seal registered work and leave the instance open for the next batch. */

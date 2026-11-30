@@ -13,8 +13,10 @@ import { deadline, earlier, expired, wait } from "./timeouts";
 type InFlight = {
 	description: string;
 	controller: AbortController;
-	/** The step's own timeout fired and its late result is being undone. */
-	undoing?: boolean;
+	/** Set while the late result of a timed-out step is being undone. */
+	undo?: AbortController;
+	/** Rollback stopped waiting for that undo and recorded it as a failure. */
+	abandoned?: boolean;
 };
 
 const emptyResult = (): RollbackResult => ({
@@ -33,6 +35,8 @@ export const createRollbackScope = (
 	let state: "open" | "rollingBack" | "closed" = "open";
 	let activeRollback: Promise<RollbackResult> | undefined;
 	let undoTimeout = options.undoTimeout;
+	// Failures of the single rollback, including late undos that fail during it.
+	const failures: RollbackFailure[] = [];
 
 	const report = async (result: RollbackResult) => {
 		if (
@@ -51,8 +55,8 @@ export const createRollbackScope = (
 	const compensate = (
 		op: RollbackOperation,
 		limit: ReturnType<typeof deadline>,
+		controller = new AbortController(),
 	) => {
-		const controller = new AbortController();
 		const timeout = op.undoTimeout ?? undoTimeout;
 		const task = Promise.resolve().then(() => {
 			controller.signal.throwIfAborted();
@@ -71,15 +75,18 @@ export const createRollbackScope = (
 		entries.map(({ description }) => description);
 
 	// The caller of a timed-out step already saw it fail, so a result that
-	// still arrives is undone at once. A failure is reported, never thrown, and
-	// the hook is not awaited: it may call rollback(), which settles this step.
-	const undoLate = (op: RollbackOperation) =>
-		compensate(op, overall).catch((error) => {
-			void report({
-				...emptyResult(),
-				failures: [{ description: op.description, error }],
-			});
+	// still arrives is undone at once. A failure is never thrown: during
+	// rollback it joins the rollback result, otherwise it is reported. The hook
+	// is not awaited: it may call rollback(), which settles this step.
+	const undoLate = (op: RollbackOperation, entry: InFlight) => {
+		entry.undo = new AbortController();
+		return compensate(op, overall, entry.undo).catch((error) => {
+			if (entry.abandoned) return;
+			const failure = { description: op.description, error };
+			if (state === "rollingBack") failures.push(failure);
+			else void report({ ...emptyResult(), failures: [failure] });
 		});
+	};
 
 	const cancel = (reason: unknown) => {
 		for (const { controller } of inFlight.values()) controller.abort(reason);
@@ -96,12 +103,20 @@ export const createRollbackScope = (
 					earlier(overall, deadline(runOptions.settleTimeout)),
 					"settle",
 				);
-			} catch {
-				// Steps still running are reported as unsettled.
+			} catch (error) {
+				// Rollback stops waiting. A late undo still running is asked to stop
+				// and counts as a failed compensation; forward steps still running
+				// are reported as unsettled.
+				for (const [tracked, entry] of inFlight) {
+					if (!entry.undo) continue;
+					entry.abandoned = true;
+					inFlight.delete(tracked);
+					failures.push({ description: entry.description, error });
+					entry.undo.abort(error);
+				}
 			}
 		}
 
-		const failures: RollbackFailure[] = [];
 		while (ops.length && !expired(overall)) {
 			const op = ops.pop();
 			if (!op) break;
@@ -114,7 +129,11 @@ export const createRollbackScope = (
 		}
 
 		state = "closed";
-		const result = { failures, pending: ops.splice(0), unsettled: unsettled() };
+		const result = {
+			failures: [...failures],
+			pending: ops.splice(0),
+			unsettled: unsettled(),
+		};
 		void report(result);
 		return result;
 	};
@@ -177,8 +196,7 @@ export const createRollbackScope = (
 						};
 						const timedOut = state === "open" && controller.signal.aborted;
 						if (timedOut && !expired(overall)) {
-							entry.undoing = true;
-							return undoLate(op).finally(untrack);
+							return undoLate(op, entry).finally(untrack);
 						}
 						ops.push(op);
 					}
@@ -214,7 +232,7 @@ export const createRollbackScope = (
 				const undos: Promise<unknown>[] = [];
 				const running: InFlight[] = [];
 				for (const [tracked, entry] of inFlight) {
-					if (entry.undoing) undos.push(tracked);
+					if (entry.undo) undos.push(tracked);
 					else running.push(entry);
 				}
 				if (inFlight.size) cancel(new RolledBackError());
