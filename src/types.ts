@@ -29,8 +29,9 @@ export type RollbackResult = {
 	/** Unattempted compensations, in registration order. */
 	pending: readonly RollbackOperation[];
 	/**
-	 * Descriptions of forward steps still running when rollback returned. A
-	 * result they produce later is not compensated.
+	 * Descriptions of steps rollback stopped waiting for: a forward step still
+	 * running, whose later result is not compensated, or a timed-out step whose
+	 * late compensation was still running.
 	 */
 	unsettled: readonly string[];
 };

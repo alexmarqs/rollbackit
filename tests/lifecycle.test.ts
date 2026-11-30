@@ -624,3 +624,41 @@ test("a scope that succeeds waits for a late undo that is already running", asyn
 	expect(events).toEqual(["undo started", "undo finished", "scope returned"]);
 	expect(onFailures).not.toHaveBeenCalled();
 });
+
+test("an onFailures hook that awaits rollback does not deadlock a failing late undo", async () => {
+	vi.useFakeTimers();
+	const late = deferred<number>();
+	const older = vi.fn(async () => {});
+	const rollbacks: Promise<RollbackResult>[] = [];
+	const rb = createRollback({
+		onFailures: async (result) => {
+			if (result.failures.length) {
+				const run = rb.rollback();
+				rollbacks.push(run);
+				await run;
+			}
+		},
+	});
+	rb.add("older", older);
+	const slow = rb.step(
+		"slow",
+		() => late.promise,
+		async () => {
+			throw new Error("late cleanup");
+		},
+		{ timeout: 5 },
+	);
+	const caught = expect(slow).rejects.toMatchObject({ phase: "step" });
+	await vi.advanceTimersByTimeAsync(5);
+	await caught;
+
+	late.resolve(42);
+	await vi.advanceTimersByTimeAsync(0);
+	expect(rollbacks).toHaveLength(1);
+	await expect(rollbacks[0]).resolves.toEqual({
+		failures: [],
+		pending: [],
+		unsettled: [],
+	});
+	expect(older).toHaveBeenCalledOnce();
+});

@@ -246,7 +246,7 @@ A step's result is handled by when it arrives:
 | --- | --- |
 | While the scope is open | Its compensation is registered. |
 | While the scope is open, after the step's own timeout | It is compensated at once, because the caller already saw the step fail. A failure is reported through `onFailures`. |
-| During rollback, including settling | Its compensation joins the unwind and runs next. |
+| During rollback, including settling | Its compensation joins the unwind and runs next. If the unwind stops first (`stopOnFailure` or `totalTimeout`), it is returned in `pending`. |
 | After rollback returned or the scope closed | Nothing runs. The step is named in `unsettled` and recovery is up to the caller. |
 
 Rollback settles a compensation for a timed-out step that is already running
@@ -379,7 +379,7 @@ Pending operations expose `rollback(signal)` for caller-managed recovery.
 | --- | --- |
 | `failures` | Compensation failures and timeouts as `{ description, error }` records. |
 | `pending` | Unattempted compensations in registration order, with their rollback functions. |
-| `unsettled` | Descriptions of steps whose forward promises were still pending when rollback returned. A result they produce later is not compensated. |
+| `unsettled` | Descriptions of steps rollback stopped waiting for: a step whose forward promise was still pending (a result it produces later is not compensated), or a timed-out step whose late compensation was still running. |
 
 ### `withRollback<T>(fn, options?): Promise<T>`
 

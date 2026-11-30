@@ -71,14 +71,15 @@ export const createRollbackScope = (
 		entries.map(({ description }) => description);
 
 	// The caller of a timed-out step already saw it fail, so a result that
-	// still arrives is undone at once. A failure is reported, never thrown.
+	// still arrives is undone at once. A failure is reported, never thrown, and
+	// the hook is not awaited: it may call rollback(), which settles this step.
 	const undoLate = (op: RollbackOperation) =>
-		compensate(op, overall).catch((error) =>
-			report({
+		compensate(op, overall).catch((error) => {
+			void report({
 				...emptyResult(),
 				failures: [{ description: op.description, error }],
-			}),
-		);
+			});
+		});
 
 	const cancel = (reason: unknown) => {
 		for (const { controller } of inFlight.values()) controller.abort(reason);
