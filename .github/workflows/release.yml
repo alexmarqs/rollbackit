@@ -18,7 +18,7 @@ jobs:
     permissions:
       contents: write # to create the release PR and git tags
       pull-requests: write # to open/update the "Version Packages" PR
-      id-token: write # to publish to npm with provenance
+      id-token: write # npm trusted publishing (OIDC): no token, signed provenance
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -28,12 +28,14 @@ jobs:
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
 
+      # Trusted publishing needs npm >= 11.5.1, which Node 24 bundles (Node 22
+      # ships npm 10). No `registry-url`: it would write an .npmrc that expects
+      # a token, and this job has none.
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
           cache: pnpm
-          registry-url: https://registry.npmjs.org
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -48,7 +50,6 @@ jobs:
           publish: pnpm run release:publish # changeset publish: publish to npm + tag
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          NPM_TOKEN: ${{ secrets.NPM_TOKEN }} # changesets action reads this to set up .npmrc auth
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }} # used by setup-node's .npmrc
-          # Provenance requires a PUBLIC repo — re-enable once this repo is public.
-          # NPM_CONFIG_PROVENANCE: "true"
+          # No NPM_TOKEN on purpose. npm authenticates this workflow through
+          # OIDC (the package's trusted publisher on npmjs.com is this file,
+          # release.yml) and attaches a signed provenance statement by itself.
