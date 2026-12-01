@@ -17,7 +17,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write # to create the release PR and git tags
-      pull-requests: write # to open/update the "Version Packages" PR
+      pull-requests: write # to open/update the "Release rollbackit" PR
       id-token: write # npm trusted publishing (OIDC): no token, signed provenance
     steps:
       - name: Checkout
@@ -48,6 +48,8 @@ jobs:
         with:
           version: pnpm run release # changeset version: bump versions + changelog
           publish: pnpm run release:publish # changeset publish: publish to npm + tag
+          title: Release rollbackit # the release PR (default: "Version Packages")
+          commit: Release rollbackit # its version-bump commit
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # No NPM_TOKEN on purpose. npm authenticates this workflow through
